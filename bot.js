@@ -569,3 +569,15 @@ bot.catch((err, ctx) => {
     process.exit(1);
   }
 })();
+
+const express = require("express");
+const app = express();
+const WEB_PORT = process.env.PORT || 3000; // 🟢 o'zgartirdik
+
+app.get("/", (req, res) => {
+  res.send("✅ Bot is running and connected to Render!");
+});
+
+app.listen(WEB_PORT, () => {
+  console.log(`🌍 Server running on port ${WEB_PORT}`);
+});
