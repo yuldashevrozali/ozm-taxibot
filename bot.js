@@ -1,23 +1,21 @@
 // bot.js
 require('dotenv').config();
-const express = require('express');
 const { Telegraf, Markup } = require('telegraf');
 const mongoose = require('mongoose');
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = process.env.ADMIN_ID ? parseInt(process.env.ADMIN_ID, 10) : NaN;
-const MONGO_URI = process.env.MONGO_URI;
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const BOT_TOKEN = process.env.BOT_TOKEN || '8097439513:AAE8UfQlPhMdXMmor2Dv4ZdG2kfnGI0_xro';
+const ADMIN_ID = parseInt(process.env.ADMIN_ID || '7341387002', 10);
+const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://mingodbuchun_db_user:hJ5FSZaFLMz6uEuc@cluster0.5dqhrf9.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0';
 
-if (!BOT_TOKEN || !ADMIN_ID || !MONGO_URI) {
-  console.error('Iltimos .env faylga quyidagilarni toʻldiring: BOT_TOKEN, ADMIN_ID, MONGO_URI');
+if (BOT_TOKEN === 'REPLACE_BOT_TOKEN' || ADMIN_ID === 0 || MONGO_URI === 'REPLACE_MONGO_URI') {
+  console.error('Iltimos .env faylga BOT_TOKEN, ADMIN_ID va MONGO_URI ni toʻldiring.');
   process.exit(1);
 }
 
 const bot = new Telegraf(BOT_TOKEN);
 
 // -------------------- Mongoose modellari --------------------
-mongoose.connect(MONGO_URI)
+mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true })
   .then(()=> console.log('MongoDB ga ulandi.'))
   .catch(err => { console.error('MongoDB xato:', err); process.exit(1); });
 
@@ -80,17 +78,11 @@ function fareForPax(pax) {
 }
 
 async function logEvent(type, details) {
-  try {
-    const ev = new Event({ type, details });
-    await ev.save();
-  } catch (e) {
-    console.error('Event saqlashda xato:', e.message);
-  }
-  // adminni xabardor qilamiz (agar admin id to'g'ri bo'lsa)
-  if (!isNaN(ADMIN_ID)) {
-    const text = `📌 Hodisa: ${type}\n${JSON.stringify(details, null, 2)}`;
-    try { await bot.telegram.sendMessage(ADMIN_ID, text); } catch (e) { console.error('Adminga xabar yuborilmadi', e.message); }
-  }
+  const ev = new Event({ type, details });
+  await ev.save();
+  // adminni xabardor qilamiz
+  const text = `📌 Hodisa: ${type}\n${JSON.stringify(details, null, 2)}`;
+  try { await bot.telegram.sendMessage(ADMIN_ID, text); } catch (e) { console.error('Adminga xabar yuborilmadi', e.message); }
 }
 
 // Inline location buttons
@@ -100,7 +92,7 @@ function locationKeyboard(prefix, exclude) {
   return Markup.inlineKeyboard(opts, { columns: 2 });
 }
 
-// -------------------- Sessiyalar (ephemeral) --------------------
+// -------------------- Sessiyalar (ephemeral, foydalanuvchi uchun) --------------------
 const SESSIONS = {}; // userId -> { from, to, pax }
 
 // Admin multi-step states
@@ -111,21 +103,19 @@ const adminStates = {}; // adminId -> { expect: 'target'|'amount'|'add_driver_id
 // /start
 bot.start(async (ctx) => {
   const u = ctx.from;
-  try {
-    await User.updateOne({ tgId: u.id }, { $setOnInsert: { tgId: u.id } }, { upsert: true });
-  } catch (e) { console.error('User saqlash xato:', e.message); }
+  await User.updateOne({ tgId: u.id }, { $setOnInsert: { tgId: u.id } }, { upsert: true });
   SESSIONS[u.id] = {};
   await ctx.reply('Assalomu alaykum! Qayerdan ketmoqchisiz?', locationKeyboard('from_'));
   await logEvent('user_started', { userId: u.id, name: u.username || u.first_name });
 });
 
-// Callback queries
+// Callback queries (location, pax, driver actions, admin buttons)
 bot.on('callback_query', async (ctx) => {
   const q = ctx.callbackQuery;
   const data = q.data;
   const fromUser = q.from;
   try {
-    // --- from_
+    // --- manba tanlash ---
     if (data.startsWith('from_')) {
       const fromLoc = data.slice(5);
       SESSIONS[fromUser.id] = { from: fromLoc };
@@ -134,7 +124,7 @@ bot.on('callback_query', async (ctx) => {
       return;
     }
 
-    // --- to_
+    // --- manzil tanlash ---
     if (data.startsWith('to_')) {
       const toLoc = data.slice(3);
       const sess = SESSIONS[fromUser.id] || {};
@@ -144,6 +134,7 @@ bot.on('callback_query', async (ctx) => {
       }
       sess.to = toLoc;
       SESSIONS[fromUser.id] = sess;
+      // pax buttons
       const paxBtn = Markup.inlineKeyboard([
         Markup.button.callback('1', `pax_1`),
         Markup.button.callback('2', `pax_2`),
@@ -155,13 +146,14 @@ bot.on('callback_query', async (ctx) => {
       return;
     }
 
-    // --- pax_
+    // --- pax tanlash ---
     if (data.startsWith('pax_')) {
       const pax = parseInt(data.split('_')[1], 10);
       const sess = SESSIONS[fromUser.id] || {};
       if (!sess.from || !sess.to) { await ctx.answerCbQuery('Iltimos /start dan boshlang.'); return; }
       sess.pax = pax;
       SESSIONS[fromUser.id] = sess;
+      // request contact
       await ctx.editMessageText(`Siz ${pax} kishi uchun buyurtma bermoqchisiz.\nIltimos telefon raqamingizni yuboring (kontakt yuborish tugmasi bilan).`);
       await ctx.answerCbQuery();
       await ctx.reply('Kontakt yuboring:', Markup.keyboard([
@@ -171,10 +163,10 @@ bot.on('callback_query', async (ctx) => {
       return;
     }
 
-    // --- accept/reject
+    // --- driver qabul/rad param: accept_<reqId>_<driverTgId> ---
     if (data.startsWith('accept_') || data.startsWith('reject_')) {
       const parts = data.split('_');
-      const action = parts[0];
+      const action = parts[0]; // accept or reject
       const reqId = parseInt(parts[1], 10);
       const driverTgId = parseInt(parts[2], 10);
 
@@ -194,6 +186,7 @@ bot.on('callback_query', async (ctx) => {
       }
 
       if (action === 'reject') {
+        // driver rejected: faqat javob beramiz va hodisa yozamiz
         await ctx.editMessageText('Siz bu buyurtmani rad etdiz.');
         await ctx.answerCbQuery('Rad etdingiz.');
         await logEvent('order_rejected_by_driver', { reqId, driverId: driverTgId });
@@ -202,14 +195,17 @@ bot.on('callback_query', async (ctx) => {
 
       // accept
       const fare = fareForPax(req.pax);
+      // deduct fare
       driver.balance = (driver.balance || 0) - fare;
       await driver.save();
 
+      // mark request as taken
       req.status = 'taken';
       req.takenBy = driverTgId;
       req.updatedAt = new Date();
       await req.save();
 
+      // send phone only to this driver privately
       try {
         await bot.telegram.sendMessage(driverTgId,
           `✅ Siz buyurtmani qabul qildingiz!\n#${req.reqId}\nFrom: ${req.from}\nTo: ${req.to}\nYo'lovchilar: ${req.pax}\nTelefon: ${req.phone}\n${fare} UZS sizning hisobingizdan yechildi.\nJoriy balans: ${driver.balance} UZS`
@@ -218,19 +214,25 @@ bot.on('callback_query', async (ctx) => {
         console.error('Driverga shaxsiy xabar yuborishda xato:', e.message);
       }
 
+      // bildirish: boshqa barcha haydovchilarga buyurtma olinganligi haqida yuboramiz
       const otherDrivers = await Driver.find({ active: true, tgId: { $ne: driverTgId } });
       for (const d of otherDrivers) {
         try {
           await bot.telegram.sendMessage(d.tgId,
             `⚠️ Buyurtma #${req.reqId} (From: ${req.from} -> ${req.to}, ${req.pax} kishi) allaqachon ${driverTgId} tomonidan olindi.`
           );
-        } catch (e) { /* ignore */ }
+        } catch (e) { /* ignore send errors */ }
       }
 
-      try { await bot.telegram.sendMessage(req.userId, `Sizning buyurtmangiz #${req.reqId} ni ${driverTgId} qabul qildi. Iltimos ular bilan bog'laning.`); } catch (e) {}
+      // xabar: mijozga
+      try {
+        await bot.telegram.sendMessage(req.userId, `Sizning buyurtmangiz #${req.reqId} ni ${driverTgId} qabul qildi. Iltimos ular bilan bog'laning.`);
+      } catch (e) {}
 
+      // hodisalarni yozish
       await logEvent('order_taken', { reqId: req.reqId, driverId: driverTgId, fare, driverBalance: driver.balance });
 
+      // agar driver qarzi -5000 dan past bo'lsa ro'yxatdan chiqarish
       if (driver.balance < -5000) {
         driver.active = false;
         await driver.save();
@@ -245,29 +247,34 @@ bot.on('callback_query', async (ctx) => {
       return;
     }
 
-    // --- admin inline actions
+    // --- admin inline: admin_add_balance, admin_list_drivers, admin_stats, admin_add_driver ---
     if (['admin_add_balance','admin_list_drivers','admin_stats','admin_add_driver'].includes(data)) {
       if (fromUser.id !== ADMIN_ID) { await ctx.answerCbQuery('Faqat admin.'); return; }
 
+      // Taksilar ro'yxati - ko'rsatish va Tekshir tugmasi
       if (data === 'admin_list_drivers') {
-        const drivers = await Driver.find({}).lean();
-        if (!drivers || drivers.length === 0) {
+        const drivers = await Driver.find({});
+        if (drivers.length === 0) {
           await ctx.editMessageText('🚕 Taksilar ro\'yxati bo\'sh.');
           await ctx.answerCbQuery();
           return;
         }
+        // Build text and inline buttons per driver
         let text = '🚕 Taksilar ro\'yxati:\n\n';
         const buttons = [];
         drivers.forEach(d => {
           text += `ID: ${d.tgId} — Balans: ${d.balance} — ${d.active ? 'active' : 'inactive'}\n`;
           buttons.push(Markup.button.callback(`Tekshir ${d.tgId}`, `driver_check_${d.tgId}`));
         });
+        // add add-driver button
         buttons.push(Markup.button.callback('Taksi qo\'shish', 'admin_add_driver'));
+        // chunk buttons into rows of 2
         await ctx.editMessageText(text, Markup.inlineKeyboard(buttons, { columns: 2 }));
         await ctx.answerCbQuery();
         return;
       }
 
+      // Admin: yangi taksi qo'shish - boshlanish (so'raydi ID)
       if (data === 'admin_add_driver') {
         adminStates[ADMIN_ID] = { expect: 'add_driver_id' };
         await ctx.editMessageText('Taksi qo\'shish — avvalo haydovchining Telegram ID sini kiriting (raqam):');
@@ -275,6 +282,7 @@ bot.on('callback_query', async (ctx) => {
         return;
       }
 
+      // Admin: top-up existing driver
       if (data === 'admin_add_balance') {
         adminStates[ADMIN_ID] = { expect: 'target' };
         await ctx.editMessageText('Qaysi driver (Telegram ID) ga pul qo\'shmoqchisiz? (raqam)');
@@ -295,7 +303,7 @@ bot.on('callback_query', async (ctx) => {
       }
     }
 
-    // driver check / reactivate
+    // --- driver check and reactivate callbacks ---
     if (data.startsWith('driver_check_') || data.startsWith('driver_reactivate_')) {
       if (fromUser.id !== ADMIN_ID) { await ctx.answerCbQuery('Faqat admin.'); return; }
 
@@ -309,6 +317,7 @@ bot.on('callback_query', async (ctx) => {
           return;
         }
         let text = `Taksi ID: ${driver.tgId}\nBalans: ${driver.balance} UZS\nHolat: ${driver.active ? 'active' : 'inactive'}`;
+        // if inactive and debt > 5000 offer reactivate button
         const buttons = [];
         if (!driver.active && driver.balance < -5000) {
           buttons.push(Markup.button.callback('Qayta ochish (balans 0)', `driver_reactivate_${driver.tgId}`));
@@ -327,6 +336,7 @@ bot.on('callback_query', async (ctx) => {
           await ctx.answerCbQuery('Taksi topilmadi.');
           return;
         }
+        // Qayta ochish: balansni 0 qilib, active true qilamiz
         driver.balance = 0;
         driver.active = true;
         await driver.save();
@@ -340,7 +350,7 @@ bot.on('callback_query', async (ctx) => {
     await ctx.answerCbQuery();
   } catch (err) {
     console.error('callback_query error:', err);
-    try { await ctx.answerCbQuery('Xato yuz berdi.'); } catch (_) {}
+    await ctx.answerCbQuery('Xato yuz berdi.');
   }
 });
 
@@ -361,16 +371,18 @@ bot.on('message', async (ctx) => {
   const text = ctx.message.text;
   const userId = ctx.from.id;
 
+  // Bekor qilish
   if (text && text.toLowerCase() === 'bekor qilish') {
     delete SESSIONS[userId];
     await ctx.reply('Buyurtma bekor qilindi.', Markup.removeKeyboard());
     return;
   }
 
-  // Admin multi-step
+  // Admin multi-step states handling
   if (userId === ADMIN_ID && adminStates[ADMIN_ID] && adminStates[ADMIN_ID].expect) {
     const st = adminStates[ADMIN_ID];
 
+    // --- add driver flow: expect add_driver_id then add_driver_amount ---
     if (st.expect === 'add_driver_id') {
       const tgt = parseInt(text.trim(), 10);
       if (!tgt || isNaN(tgt)) { await ctx.reply('Iltimos to\'g\'ri Telegram ID sifatida raqam kiriting.'); return; }
@@ -383,6 +395,7 @@ bot.on('message', async (ctx) => {
       const amount = parseInt(text.trim(), 10);
       if (isNaN(amount)) { await ctx.reply('Iltimos raqam kiriting.'); return; }
       const tgId = st.newDriverId;
+      // create or update driver
       let driver = await Driver.findOne({ tgId });
       if (!driver) {
         driver = new Driver({ tgId, balance: amount, active: true });
@@ -397,6 +410,7 @@ bot.on('message', async (ctx) => {
       return;
     }
 
+    // --- top-up existing driver (admin_add_balance flow) ---
     if (st.expect === 'target') {
       const tgt = parseInt(text.trim(), 10);
       if (!tgt || isNaN(tgt)) { await ctx.reply('Iltimos toʻgʻri ID kiriting.'); return; }
@@ -413,6 +427,7 @@ bot.on('message', async (ctx) => {
         driver = new Driver({ tgId: targetId, balance: amount, active: true });
       } else {
         driver.balance = (driver.balance || 0) + amount;
+        // if previously inactive and balance positive, re-activate
         if (!driver.active && driver.balance > -5000) driver.active = true;
       }
       await driver.save();
@@ -423,6 +438,7 @@ bot.on('message', async (ctx) => {
     }
   }
 
+  // If user is in session and sends plain phone text
   if (SESSIONS[userId] && SESSIONS[userId].from && SESSIONS[userId].to && SESSIONS[userId].pax && text) {
     const phoneCandidate = text.trim();
     if (/^[+\d][\d\s\-()]{5,20}$/.test(phoneCandidate)) {
@@ -431,6 +447,7 @@ bot.on('message', async (ctx) => {
     }
   }
 
+  // /admin text typed by admin
   if (text && text.startsWith('/admin')) {
     if (userId !== ADMIN_ID) { await ctx.reply('Bu buyruq faqat admin uchun.'); return; }
     await ctx.reply('Admin panel. Tanlang:', Markup.inlineKeyboard([
@@ -442,6 +459,7 @@ bot.on('message', async (ctx) => {
     return;
   }
 
+  // /taxi command for drivers
   if (text && text === '/taxi') {
     const driver = await Driver.findOne({ tgId: userId, active: true });
     if (!driver) {
@@ -449,15 +467,18 @@ bot.on('message', async (ctx) => {
       return;
     }
 
+    // Get statistics for this driver
     const offeredRequests = await Event.countDocuments({ type: 'request_offered_to_driver', 'details.driverId': userId });
     const takenRequests = await Request.find({ takenBy: userId, status: 'taken' });
     const rejectedRequests = await Event.countDocuments({ type: 'order_rejected_by_driver', 'details.driverId': userId });
 
+    // Calculate total earned (sum of fares for taken requests)
     let totalEarned = 0;
     for (const req of takenRequests) {
       totalEarned += fareForPax(req.pax);
     }
 
+    // Build taken passengers list
     let takenList = '';
     if (takenRequests.length > 0) {
       takenList = takenRequests.map(req => `#${req.reqId} - ${req.from} → ${req.to}, ${req.pax} kishi`).join('\n');
@@ -497,6 +518,7 @@ async function createAndBroadcastRequest(ctx, phone) {
   });
   await req.save();
 
+  // log event
   await logEvent('new_request', {
     reqId: req.reqId,
     userId,
@@ -505,10 +527,12 @@ async function createAndBroadcastRequest(ctx, phone) {
     pax: req.pax
   });
 
+  // reply to user
   try { await ctx.deleteMessage(); } catch (e) {}
   await ctx.reply(`Sizning zakazingiz qabul qilindi. Zakaz ID: ${req.reqId}. Taksilarga jo'natildi.`, Markup.removeKeyboard());
   delete SESSIONS[userId];
 
+  // Broadcast to active drivers
   const drivers = await Driver.find({ active: true });
   if (!drivers || drivers.length === 0) {
     await ctx.reply('Hozircha mavjud taksilar topilmadi. Admin bilan bog\'laning.');
@@ -524,60 +548,20 @@ async function createAndBroadcastRequest(ctx, phone) {
     ], { columns: 2 });
     try {
       await bot.telegram.sendMessage(d.tgId, text, keyboard);
+      // log that request was offered to this driver
       await logEvent('request_offered_to_driver', { reqId: req.reqId, driverId: d.tgId });
     } catch (e) {
       console.error(`Driver ${d.tgId} ga yuborishda xato:`, e.message);
+      // agar yuborib bo'lmasa, hodisa yozamiz
       await logEvent('driver_message_failed', { driverId: d.tgId, reqId: req.reqId, err: e.message });
     }
   }
 }
 
-// Graceful errors
+// Graceful stop
 bot.catch((err, ctx) => {
   console.error('Bot xatosi:', err);
 });
-
-// Launch bot (polling) and start Express server to bind PORT for Render
-(async () => {
-  try {
-    await bot.launch();
-    console.log('Bot ishga tushdi (polling).');
-
-    // Express minimal server for Render port binding + health check
-    const app = express();
-    app.get('/', (req, res) => res.send('Bot is running'));
-    app.get('/health', (req, res) => res.json({ ok: true, uptime: process.uptime() }));
-
-    const server = app.listen(PORT, () => {
-      console.log(`Express server listening on port ${PORT}`);
-    });
-
-    // graceful shutdown
-    const shutdown = async () => {
-      console.log('Shutdown signali olindi, bot to‘xtatilmoqda...');
-      try { await bot.stop(); } catch (e) { console.error('Bot stop xato:', e.message); }
-      server.close(() => {
-        console.log('HTTP server yopildi.');
-        process.exit(0);
-      });
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-
-  } catch (e) {
-    console.error('Botni ishga tushirishda xato:', e);
-    process.exit(1);
-  }
-})();
-
-const express = require("express");
-const app = express();
-const WEB_PORT = process.env.PORT || 3000; // 🟢 o'zgartirdik
-
-app.get("/", (req, res) => {
-  res.send("✅ Bot is running and connected to Render!");
-});
-
-app.listen(WEB_PORT, () => {
-  console.log(`🌍 Server running on port ${WEB_PORT}`);
-});
+bot.launch().then(()=> console.log('Bot ishga tushdi')).catch(e => console.error(e));
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
